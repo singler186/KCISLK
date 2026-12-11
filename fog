@@ -1,0 +1,216 @@
+/*******************************************************************************
+ * Linkou urban heat island: yearly trend and distribution, 2000–2025 (GEE, JavaScript)
+ * Project: The City, the Climate, or Both? (Utopia World 2027)
+ *
+ *   A. Landsat 5/7/8/9 land surface temperature (30 m, daytime ~10:30)
+ *        -> LST and UTFVI maps every 5 years, per-pixel trend, yearly SUHI table
+ *   B. MODIS Terra/Aqua LST (1 km, day ~10:30/13:30 and night ~22:30/01:30)
+ *        -> yearly day- and night-time SUHI (night matters most for fog)
+ *
+ * SUHI (surface urban heat island) = mean LST(city) − mean LST(rural reference)
+ * UTFVI = (Ts − Tmean) / Ts   (Ts, Tmean in Kelvin; Tmean over the whole map region)
+ ******************************************************************************/
+
+// ============================== 0. SETTINGS ==================================
+var city = ee.FeatureCollection('projects/ee-singler97/assets/Linkou_city').union(1).geometry();
+
+// Use THE SAME rural reference as in the fog script, so results are comparable.
+// PLACEHOLDER rectangle in NW Linkou farmland: replace with your own polygon/asset.
+var ref = ee.Geometry.Rectangle([121.315, 25.095, 121.355, 25.125]);
+
+var region = city.buffer(3000).bounds();   // map extent and UTFVI background
+var Y0 = 2000, Y1 = 2025;
+var M0 = 6, M1 = 9;          // season for Landsat daytime UHI: Jun–Sep (hot season)
+var FOG_M0 = 1, FOG_M1 = 4;  // fog season for MODIS night UHI (matches the fog script)
+var EXPORT_FOLDER = 'Linkou_fog_project';
+var CRS = 'EPSG:3826';
+
+Map.centerObject(city, 13);
+Map.setOptions('HYBRID');
+
+// ===================== A. LANDSAT LST (30 m, daytime) ========================
+// Collection 2 Level 2: surface temperature band scaled to Kelvin.
+function prep(img, stBand) {
+  var qa = img.select('QA_PIXEL');
+  var clear = qa.bitwiseAnd(1 << 1).eq(0)       // dilated cloud
+    .and(qa.bitwiseAnd(1 << 3).eq(0))           // cloud
+    .and(qa.bitwiseAnd(1 << 4).eq(0));          // cloud shadow
+  var lstK = img.select(stBand).multiply(0.00341802).add(149.0).rename('LST_K');
+  var sr = img.select(stBand === 'ST_B10' ? ['SR_B4', 'SR_B5'] : ['SR_B3', 'SR_B4'], ['R', 'NIR'])
+    .multiply(0.0000275).add(-0.2);
+  var ndvi = sr.normalizedDifference(['NIR', 'R']).rename('NDVI');
+  return lstK.addBands(ndvi).updateMask(clear)
+    .copyProperties(img, ['system:time_start']);
+}
+
+var landsat = ee.ImageCollection('LANDSAT/LT05/C02/T1_L2').map(function (i) { return prep(i, 'ST_B6'); })
+  .merge(ee.ImageCollection('LANDSAT/LE07/C02/T1_L2').map(function (i) { return prep(i, 'ST_B6'); }))
+  .merge(ee.ImageCollection('LANDSAT/LC08/C02/T1_L2').map(function (i) { return prep(i, 'ST_B10'); }))
+  .merge(ee.ImageCollection('LANDSAT/LC09/C02/T1_L2').map(function (i) { return prep(i, 'ST_B10'); }))
+  .filterBounds(region)
+  .filter(ee.Filter.calendarRange(M0, M1, 'month'));
+
+// Yearly composite: median of a 3-year window centred on the year (Taiwan summers
+// are cloudy). The window never extends past Y1.
+function yearComposite(y) {
+  y = ee.Number(y);
+  var col = landsat.filterDate(ee.Date.fromYMD(y.subtract(1), 1, 1),
+                               ee.Date.fromYMD(y.add(1).min(Y1), 12, 31));
+  var med = col.median().clip(region);
+  var lstK = med.select('LST_K');
+  var tmean = ee.Number(lstK.reduceRegion({reducer: ee.Reducer.mean(), geometry: region,
+                                           scale: 30, maxPixels: 1e10}).get('LST_K'));
+  var utfvi = lstK.subtract(tmean).divide(lstK).rename('UTFVI');
+  return lstK.subtract(273.15).rename('LST')
+    .addBands(utfvi).addBands(med.select('NDVI'))
+    .addBands(ee.Image.constant(y).toFloat().rename('year'))
+    .set({year: y, n_images: col.size()});
+}
+
+var years = ee.List.sequence(Y0, Y1);
+var annual = ee.ImageCollection.fromImages(years.map(yearComposite));
+
+function meanIn(img, geom, band, scale) {
+  return img.reduceRegion({reducer: ee.Reducer.mean(), geometry: geom,
+                           scale: scale, maxPixels: 1e10}).get(band);
+}
+
+// Yearly table (Landsat part)
+var landsatTable = ee.FeatureCollection(annual.map(function (img) {
+  var lc = meanIn(img, city, 'LST', 30);
+  var lr = meanIn(img, ref, 'LST', 30);
+  // share of the city with the strongest heat stress (UTFVI > 0.020)
+  var hot = img.select('UTFVI').gt(0.02).rename('hot');
+  var hotShare = meanIn(hot, city, 'hot', 30);
+  return ee.Feature(null, {
+    year: img.get('year'),
+    lst_city_day: lc,
+    lst_ref_day: lr,
+    suhi_day_landsat: ee.Number(lc).subtract(ee.Number(lr)),
+    utfvi_city: meanIn(img, city, 'UTFVI', 30),
+    hot_share_pct: ee.Number(hotShare).multiply(100),
+    ndvi_city: meanIn(img, city, 'NDVI', 30),
+    n_images: img.get('n_images')
+  });
+}));
+
+// --- Distribution maps every 5 years ---
+var epochs = [2000, 2005, 2010, 2015, 2020, 2025];
+function epochImg(y) { return annual.filter(ee.Filter.eq('year', y)).first(); }
+
+var lstStack = ee.Image.cat(epochs.map(function (y) {
+  return ee.Image(epochImg(y)).select('LST').rename('LST_' + y);
+}));
+var utfviStack = ee.Image.cat(epochs.map(function (y) {
+  return ee.Image(epochImg(y)).select('UTFVI').rename('UTFVI_' + y);
+}));
+
+// UTFVI ecological evaluation classes (1 = excellent ... 6 = worst)
+function utfviClass(u) {
+  return ee.Image(1)
+    .where(u.gte(0), 2).where(u.gte(0.005), 3).where(u.gte(0.010), 4)
+    .where(u.gte(0.015), 5).where(u.gte(0.020), 6)
+    .updateMask(u.mask()).rename('UTFVI_class').toByte();
+}
+
+// --- Per-pixel trend 2000–2025: Sen's slope (°C per decade) + p-value ---
+var sens = annual.select(['year', 'LST']).reduce(ee.Reducer.sensSlope())
+  .select('slope').multiply(10).rename('LST_trend_per_decade');
+var pval = annual.select(['year', 'LST']).reduce(ee.Reducer.pearsonsCorrelation())
+  .select('p-value').rename('p_value');
+
+var lstVis = {min: 25, max: 45, palette: ['313695', '74add1', 'ffffbf', 'f46d43', 'a50026']};
+Map.addLayer(lstStack.select('LST_2000'), lstVis, 'Landsat LST 2000 (°C)', false);
+Map.addLayer(lstStack.select('LST_2025'), lstVis, 'Landsat LST 2025 (°C)');
+Map.addLayer(utfviClass(utfviStack.select('UTFVI_2025')),
+  {min: 1, max: 6, palette: ['1a9850', '91cf60', 'd9ef8b', 'fee08b', 'fc8d59', 'd73027']},
+  'UTFVI class 2025', false);
+Map.addLayer(sens, {min: -1.5, max: 1.5, palette: ['2166ac', 'f7f7f7', 'b2182b']},
+  'LST trend (°C/decade)', false);
+Map.addLayer(ee.FeatureCollection([ee.Feature(city)]).style({color: '000000', fillColor: '00000000', width: 2}), {}, 'Linkou city');
+Map.addLayer(ee.FeatureCollection([ee.Feature(ref)]).style({color: '00aa00', fillColor: '00000000', width: 2}), {}, 'Rural reference');
+
+// ============ B. MODIS DAY AND NIGHT SUHI (1 km, every year) =================
+// Aqua (~13:30 day, ~01:30 night) from 2003; Terra (~10:30 / ~22:30) from 2001.
+function modisLst(id, band, y, m0, m1) {
+  var dummy = ee.Image.constant(0).rename(band).toUint16().updateMask(0);
+  return ee.ImageCollection(id).select(band)
+    .filter(ee.Filter.calendarRange(y, y, 'year'))
+    .filter(ee.Filter.calendarRange(m0, m1, 'month'))
+    .merge(ee.ImageCollection([dummy]))
+    .mean().multiply(0.02).subtract(273.15).rename('lst');
+}
+function suhi(img) {
+  var c = meanIn(img, city, 'lst', 1000), r = meanIn(img, ref, 'lst', 1000);
+  return ee.Algorithms.If(ee.Algorithms.IsEqual(c, null), null,
+         ee.Number(c).subtract(ee.Number(r)));
+}
+
+var modisTable = ee.FeatureCollection(years.map(function (y) {
+  y = ee.Number(y);
+  var aDayHot    = modisLst('MODIS/061/MYD11A1', 'LST_Day_1km',   y, M0, M1);
+  var aNightHot  = modisLst('MODIS/061/MYD11A1', 'LST_Night_1km', y, M0, M1);
+  var aNightFog  = modisLst('MODIS/061/MYD11A1', 'LST_Night_1km', y, FOG_M0, FOG_M1);
+  var tNightFog  = modisLst('MODIS/061/MOD11A1', 'LST_Night_1km', y, FOG_M0, FOG_M1);
+  return ee.Feature(null, {
+    year: y,
+    suhi_day_modis_JunSep: suhi(aDayHot),           // Aqua ~13:30
+    suhi_night_modis_JunSep: suhi(aNightHot),       // Aqua ~01:30
+    suhi_night_modis_fogseason: suhi(aNightFog),    // Aqua ~01:30, Jan–Apr
+    suhi_evening_modis_fogseason: suhi(tNightFog)   // Terra ~22:30, Jan–Apr
+  });
+}));
+
+// ============================ C. TABLE & CHARTS ==============================
+var joined = ee.Join.inner().apply(landsatTable, modisTable,
+  ee.Filter.equals({leftField: 'year', rightField: 'year'}));
+var table = joined.map(function (f) {
+  return ee.Feature(null, ee.Feature(f.get('primary')).toDictionary()
+    .combine(ee.Feature(f.get('secondary')).toDictionary()));
+});
+
+print('Yearly UHI table', table);
+var opts = function (t, v) {
+  return {title: t, hAxis: {format: '####'}, vAxis: {title: v}, pointSize: 4,
+          trendlines: {0: {color: '000000'}}};
+};
+print(ui.Chart.feature.byFeature(table, 'year', ['lst_city_day', 'lst_ref_day'])
+  .setOptions({title: 'Landsat daytime LST, Jun–Sep (°C)', hAxis: {format: '####'}, pointSize: 4}));
+print(ui.Chart.feature.byFeature(table, 'year', ['suhi_day_landsat'])
+  .setOptions(opts('Daytime SUHI, Landsat (city − reference, °C)', '°C')));
+print(ui.Chart.feature.byFeature(table, 'year', ['hot_share_pct'])
+  .setOptions(opts('Share of city with UTFVI > 0.020 (%)', '%')));
+print(ui.Chart.feature.byFeature(table, 'year',
+  ['suhi_day_modis_JunSep', 'suhi_night_modis_JunSep', 'suhi_night_modis_fogseason'])
+  .setOptions({title: 'MODIS SUHI: day vs. night (°C)', hAxis: {format: '####'}, pointSize: 4}));
+print('Landsat images per 3-year window', ui.Chart.feature.byFeature(table, 'year', 'n_images')
+  .setChartType('ColumnChart'));
+
+// ================================ D. EXPORTS =================================
+Export.table.toDrive({
+  collection: table, description: 'Linkou_UHI_trend_2000_2025', folder: EXPORT_FOLDER,
+  fileFormat: 'CSV',
+  selectors: ['year', 'lst_city_day', 'lst_ref_day', 'suhi_day_landsat', 'utfvi_city',
+              'hot_share_pct', 'ndvi_city', 'n_images', 'suhi_day_modis_JunSep',
+              'suhi_night_modis_JunSep', 'suhi_night_modis_fogseason',
+              'suhi_evening_modis_fogseason']
+});
+
+// LST (°C) every 5 years, 30 m
+Export.image.toDrive({
+  image: lstStack.toFloat(), description: 'Linkou_LST_2000_2025', folder: EXPORT_FOLDER,
+  region: region, scale: 30, crs: CRS, maxPixels: 1e10
+});
+// UTFVI every 5 years (continuous values) + 2000 and 2025 classes
+Export.image.toDrive({
+  image: utfviStack.toFloat()
+    .addBands(utfviClass(utfviStack.select('UTFVI_2000')).rename('class_2000').toFloat())
+    .addBands(utfviClass(utfviStack.select('UTFVI_2025')).rename('class_2025').toFloat()),
+  description: 'Linkou_UTFVI_2000_2025', folder: EXPORT_FOLDER,
+  region: region, scale: 30, crs: CRS, maxPixels: 1e10
+});
+// Per-pixel LST trend and p-value
+Export.image.toDrive({
+  image: sens.addBands(pval).toFloat(), description: 'Linkou_LST_trend_2000_2025',
+  folder: EXPORT_FOLDER, region: region, scale: 30, crs: CRS, maxPixels: 1e10
+});
