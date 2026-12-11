@@ -1,0 +1,209 @@
+/*******************************************************************************
+ * Linkou urban area: built-up change, 2000–2025 (Google Earth Engine, JavaScript)
+ * Project: The City, the Climate, or Both? (Utopia World 2027)
+ *
+ * Three independent data sources, so the results can be cross-checked:
+ *   A. GHSL built-up surface (JRC, 100 m)   -> every 5 years 2000–2020 (2025 = model projection)
+ *   B. GAIA impervious area (Tsinghua, 30 m) -> every year 2000–2018
+ *   C. Landsat NDBI built-up (30 m, our own classification) -> every year 2000–2025
+ *
+ * Outputs (Google Drive folder EXPORT_FOLDER):
+ *   - Linkou_builtup_area_2000_2025.csv   (year, source, area_km2) -> compare with population
+ *   - GeoTIFFs in EPSG:3826 (TWD97 / TM2) for QGIS maps
+ ******************************************************************************/
+
+// ============================== 0. SETTINGS ==================================
+var aoiFC = ee.FeatureCollection('projects/ee-singler97/assets/Linkou_city');
+var aoi = aoiFC.union(1).geometry();
+
+var YEAR_START = 2000;
+var YEAR_END   = 2025;
+var EXPORT_FOLDER = 'Linkou_fog_project';
+var CRS = 'EPSG:3826';          // TWD97 / TM2 zone 121, convenient in QGIS
+
+// Landsat built-up thresholds (adjust after checking against Google Earth / GHSL)
+var NDBI_T  = 0.0;              // built-up if NDBI  >  NDBI_T
+var NDVI_T  = 0.25;             //          and NDVI <  NDVI_T
+var MNDWI_T = 0.0;              //          and MNDWI < MNDWI_T (removes water)
+
+Map.centerObject(aoiFC, 13);
+Map.setOptions('SATELLITE');
+
+// =================== A. GHSL BUILT-UP SURFACE (5-year epochs) ================
+// built_surface = m² of built-up surface inside each 100 m x 100 m cell.
+// Epochs 2000–2020 are derived from satellite imagery; 2025 is an extrapolation.
+var ghslYears = [2000, 2005, 2010, 2015, 2020, 2025];
+
+function ghslImage(y) {
+  return ee.Image('JRC/GHSL/P2023A/GHS_BUILT_S/' + y).select('built_surface');
+}
+
+var ghslStats = ee.FeatureCollection(ghslYears.map(function (y) {
+  var sum = ghslImage(y).reduceRegion({
+    reducer: ee.Reducer.sum(), geometry: aoi, scale: 100, maxPixels: 1e10
+  }).get('built_surface');
+  return ee.Feature(null, {
+    year: y,
+    source: y <= 2020 ? 'GHSL (observed)' : 'GHSL (projected)',
+    area_km2: ee.Number(sum).divide(1e6)
+  });
+}));
+
+// Built-up fraction (0–1) per cell, one band per epoch
+var ghslStack = ee.Image.cat(ghslYears.map(function (y) {
+  return ghslImage(y).divide(10000).rename('ghsl_' + y);
+})).clip(aoi);
+
+var fracVis = {min: 0, max: 0.8, palette: ['ffffff', 'fdd49e', 'fc8d59', 'd7301f', '7f0000']};
+Map.addLayer(ghslStack.select('ghsl_2000'), fracVis, 'GHSL built fraction 2000', false);
+Map.addLayer(ghslStack.select('ghsl_2020'), fracVis, 'GHSL built fraction 2020', false);
+
+// ===================== B. GAIA IMPERVIOUS (annual, 2000–2018) ================
+// change_year_index: 1 = became impervious in 2018 ... 34 = in 1985.
+// A pixel is impervious in year Y if change_year_index >= 2019 - Y.
+var gaia = ee.Image('Tsinghua/FROM-GLC/GAIA/v10').select('change_year_index');
+var gaiaYears = ee.List.sequence(YEAR_START, 2018);
+
+var gaiaStats = ee.FeatureCollection(gaiaYears.map(function (y) {
+  y = ee.Number(y);
+  var imp = gaia.gte(ee.Number(2019).subtract(y)).unmask(0);
+  var area = imp.multiply(ee.Image.pixelArea()).reduceRegion({
+    reducer: ee.Reducer.sum(), geometry: aoi, scale: 30, maxPixels: 1e10
+  }).get('change_year_index');
+  return ee.Feature(null, {year: y, source: 'GAIA', area_km2: ee.Number(area).divide(1e6)});
+}));
+
+// Year each pixel became impervious (only pixels that were impervious by 2018)
+var gaiaYearMap = ee.Image(2019).subtract(gaia).updateMask(gaia.gt(0))
+  .rename('gaia_year_built').toInt16().clip(aoi);
+Map.addLayer(gaiaYearMap, {min: 1985, max: 2018,
+  palette: ['313695', '4575b4', 'abd9e9', 'fee090', 'f46d43', 'a50026']},
+  'GAIA: year became impervious', false);
+
+// ============== C. LANDSAT NDBI BUILT-UP (annual, 2000–2025) =================
+// Collection 2 Level 2 surface reflectance. Bands renamed to common names.
+function maskAndScale(img, bands) {
+  var qa = img.select('QA_PIXEL');
+  var clear = qa.bitwiseAnd(1 << 1).eq(0)        // dilated cloud
+    .and(qa.bitwiseAnd(1 << 3).eq(0))            // cloud
+    .and(qa.bitwiseAnd(1 << 4).eq(0));           // cloud shadow
+  return img.select(bands, ['G', 'R', 'NIR', 'SWIR1', 'SWIR2'])
+    .multiply(0.0000275).add(-0.2)
+    .updateMask(clear)
+    .copyProperties(img, ['system:time_start']);
+}
+var L57 = ['SR_B2', 'SR_B3', 'SR_B4', 'SR_B5', 'SR_B7'];
+var L89 = ['SR_B3', 'SR_B4', 'SR_B5', 'SR_B6', 'SR_B7'];
+
+var landsat = ee.ImageCollection('LANDSAT/LT05/C02/T1_L2').map(function (i) { return maskAndScale(i, L57); })
+  .merge(ee.ImageCollection('LANDSAT/LE07/C02/T1_L2').map(function (i) { return maskAndScale(i, L57); }))
+  .merge(ee.ImageCollection('LANDSAT/LC08/C02/T1_L2').map(function (i) { return maskAndScale(i, L89); }))
+  .merge(ee.ImageCollection('LANDSAT/LC09/C02/T1_L2').map(function (i) { return maskAndScale(i, L89); }))
+  .filterBounds(aoi);
+
+function addIndices(img) {
+  var ndvi  = img.normalizedDifference(['NIR', 'R']).rename('NDVI');
+  var ndbi  = img.normalizedDifference(['SWIR1', 'NIR']).rename('NDBI');
+  var mndwi = img.normalizedDifference(['G', 'SWIR1']).rename('MNDWI');
+  return ndvi.addBands(ndbi).addBands(mndwi);
+}
+
+// Annual composite: median of a 3-year window centred on the year (Taiwan is
+// cloudy; Landsat 7 has SLC-off stripes after 2003). The window never goes past 2025.
+function annualComposite(y) {
+  y = ee.Number(y);
+  var start = ee.Date.fromYMD(y.subtract(1), 1, 1);
+  var end = ee.Date.fromYMD(y.add(1).min(YEAR_END), 12, 31);
+  var col = landsat.filterDate(start, end);
+  var idx = addIndices(col.median()).clip(aoi);
+  var built = idx.select('NDBI').gt(NDBI_T)
+    .and(idx.select('NDVI').lt(NDVI_T))
+    .and(idx.select('MNDWI').lt(MNDWI_T))
+    .rename('built');
+  return idx.addBands(built).set({year: y, n_images: col.size()});
+}
+
+var lsYears = ee.List.sequence(YEAR_START, YEAR_END);
+var lsStats = ee.FeatureCollection(lsYears.map(function (y) {
+  var comp = annualComposite(y);
+  var stats = comp.select('built').multiply(ee.Image.pixelArea()).rename('built_m2')
+    .addBands(comp.select(['NDBI', 'NDVI']))
+    .reduceRegion({
+      reducer: ee.Reducer.sum().forEach(['built_m2']).combine({
+        reducer2: ee.Reducer.mean().forEach(['NDBI', 'NDVI']), sharedInputs: false}),
+      geometry: aoi, scale: 30, maxPixels: 1e10
+    });
+  return ee.Feature(null, {
+    year: y, source: 'Landsat NDBI',
+    area_km2: ee.Number(stats.get('built_m2')).divide(1e6),
+    mean_NDBI: stats.get('NDBI'),
+    mean_NDVI: stats.get('NDVI'),
+    n_images: comp.get('n_images')
+  });
+}));
+
+var c2000 = annualComposite(2000);
+var c2025 = annualComposite(2025);
+Map.addLayer(c2000.select('built').selfMask(), {palette: ['ffd700']}, 'Landsat built-up 2000');
+Map.addLayer(c2025.select('built').selfMask(), {palette: ['ff0000']}, 'Landsat built-up 2025');
+Map.addLayer(c2025.select('NDBI').subtract(c2000.select('NDBI')),
+  {min: -0.3, max: 0.3, palette: ['2166ac', 'f7f7f7', 'b2182b']}, 'NDBI change 2000→2025', false);
+Map.addLayer(aoiFC.style({color: '00ffff', fillColor: '00000000', width: 2}), {}, 'Linkou city boundary');
+
+// ============================ D. CHARTS & TABLE ==============================
+var allStats = ghslStats.merge(gaiaStats).merge(lsStats);
+
+print('Built-up area by source (km²)', allStats);
+print(ui.Chart.feature.groups({
+  features: allStats, xProperty: 'year', yProperty: 'area_km2', seriesProperty: 'source'
+}).setChartType('LineChart').setOptions({
+  title: 'Linkou urban area: built-up / impervious area, 2000–2025',
+  hAxis: {title: 'Year', format: '####'},
+  vAxis: {title: 'Area (km²)'},
+  pointSize: 4, lineWidth: 2
+}));
+print('Landsat images per 3-year window (check low values):',
+  ui.Chart.feature.byFeature(lsStats, 'year', 'n_images').setChartType('ColumnChart'));
+
+Export.table.toDrive({
+  collection: allStats,
+  description: 'Linkou_builtup_area_2000_2025',
+  folder: EXPORT_FOLDER,
+  fileFormat: 'CSV',
+  selectors: ['year', 'source', 'area_km2', 'mean_NDBI', 'mean_NDVI', 'n_images']
+});
+
+// ========================= E. GEOTIFF EXPORTS FOR QGIS =======================
+// 1) GHSL built-up fraction, one band per 5-year epoch (100 m)
+Export.image.toDrive({
+  image: ghslStack.toFloat(), description: 'GHSL_built_fraction_2000_2025',
+  folder: EXPORT_FOLDER, region: aoi, scale: 100, crs: CRS, maxPixels: 1e10
+});
+
+// 2) GAIA year of becoming impervious (30 m)
+Export.image.toDrive({
+  image: gaiaYearMap, description: 'GAIA_year_impervious',
+  folder: EXPORT_FOLDER, region: aoi, scale: 30, crs: CRS, maxPixels: 1e10
+});
+
+// 3) Landsat built-up (0/1) and NDBI every 5 years (30 m)
+[2000, 2005, 2010, 2015, 2020, 2025].forEach(function (y) {
+  var comp = annualComposite(y);
+  Export.image.toDrive({
+    image: comp.select(['built', 'NDBI', 'NDVI']).toFloat(),
+    description: 'Landsat_built_NDBI_' + y,
+    folder: EXPORT_FOLDER, region: aoi, scale: 30, crs: CRS, maxPixels: 1e10
+  });
+});
+
+// 4) Change map: 0 = never built, 1 = built by 2000, 2 = new built-up 2000–2025
+var changeMap = ee.Image(0)
+  .where(c2025.select('built').eq(1), 2)
+  .where(c2000.select('built').eq(1), 1)
+  .rename('built_change').toByte().clip(aoi);
+Map.addLayer(changeMap.updateMask(changeMap.gt(0)),
+  {min: 1, max: 2, palette: ['808080', 'ff0000']}, 'Built 2000 (grey) / new 2000–2025 (red)', false);
+Export.image.toDrive({
+  image: changeMap, description: 'Landsat_built_change_2000_2025',
+  folder: EXPORT_FOLDER, region: aoi, scale: 30, crs: CRS, maxPixels: 1e10
+});
